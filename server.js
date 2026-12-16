@@ -1,53 +1,88 @@
 const express = require("express");
 const cors = require("cors");
-const { Vonage } = require("@vonage/server-sdk");
+const { AccessToken, RoomServiceClient } = require("livekit-server-sdk");
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
-// Render Environment Variables se values aayengi
-const vonage = new Vonage({
-  apiKey: process.env.VONAGE_API_KEY || "12fc5dd9",
-  apiSecret: process.env.VONAGE_API_SECRET || "dLpBK5NPascysMav",
-  applicationId: process.env.VONAGE_APPLICATION_ID,
-  privateKey: Buffer.from(process.env.VONAGE_PRIVATE_KEY || "", "utf-8")
-});
+const LIVEKIT_URL = process.env.LIVEKIT_URL || "";
+const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY || "";
+const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET || "";
+
+// HTTP host URL RoomServiceClient ke liye (wss:// ko https:// mein badalta hai)
+const LIVEKIT_HTTP_URL = LIVEKIT_URL.replace(/^wss:\/\//, "https://");
 
 app.get("/", (req, res) => {
-  res.send("AuraCaller Vonage Voice Bridge is Live!");
+  res.json({
+    ok: true,
+    service: "AuraCaller Cloud Voice Server",
+    livekitConfigured: Boolean(LIVEKIT_URL && LIVEKIT_API_KEY && LIVEKIT_API_SECRET)
+  });
 });
 
-// Outbound SIM Call with Aura AI Voice
-app.post("/api/silent-call", async (req, res) => {
+// Android app is endpoint ko call karke LiveKit room aur token lega
+app.post("/api/livekit-token", async (req, res) => {
   try {
-    const { toName, toNumber, message, voiceScript } = req.body;
-    // Indian number ko 91 format mein clean karein (bina + ke)
-    let cleanNumber = String(toNumber).replace(/\D/g, "");
-    if (cleanNumber.length === 10) cleanNumber = "91" + cleanNumber;
+    if (!LIVEKIT_URL || !LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
+      return res.status(500).json({
+        error: "Render Environment mein LIVEKIT_URL, LIVEKIT_API_KEY ya LIVEKIT_API_SECRET missing hai."
+      });
+    }
 
-    const textToSpeak =
-      voiceScript ||
-      `Namaste ${toName || ""}! Main Satya ki AI assistant Aura bol rahi hoon. Unhone kaha hai ki ${message}.`;
+    const {
+      roomName = `aura-room-${Date.now()}`,
+      participantName = "satya",
+      mode = "translate", // "translate" ya "outbound_message"
+      targetLanguage = "Bhojpuri",
+      messageToDeliver = ""
+    } = req.body;
 
-    const response = await vonage.voice.createOutboundCall({
-      to: [{ type: "phone", number: cleanNumber }],
-      from: { type: "phone", number: process.env.VONAGE_FROM_NUMBER || "919876543210" },
-      ncco: [
-        {
-          action: "talk",
-          text: textToSpeak,
-          language: "hi-IN",
-          style: 0
-        }
-      ]
+    const roomMetadata = JSON.stringify({
+      mode,
+      targetLanguage,
+      messageToDeliver
     });
 
-    console.log("Vonage Call Triggered:", response);
-    res.json({ status: "calling", uuid: response.uuid, deliveredTo: cleanNumber });
+    // Room create karke metadata set karein taaki AI agent ko language aur mode pata chal jaye
+    const roomService = new RoomServiceClient(
+      LIVEKIT_HTTP_URL,
+      LIVEKIT_API_KEY,
+      LIVEKIT_API_SECRET
+    );
+
+    await roomService.createRoom({
+      name: roomName,
+      emptyTimeout: 300,
+      maxParticipants: 4,
+      metadata: roomMetadata
+    });
+
+    const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
+      identity: participantName,
+      ttl: "30m",
+      metadata: roomMetadata
+    });
+
+    token.addGrant({
+      roomJoin: true,
+      room: roomName,
+      canPublish: true,
+      canSubscribe: true
+    });
+
+    const jwt = await token.toJwt();
+
+    res.json({
+      url: LIVEKIT_URL,
+      token: jwt,
+      roomName,
+      mode,
+      targetLanguage
+    });
   } catch (err) {
-    console.error("Vonage Error:", err);
-    res.status(500).json({ status: "error", message: err.message });
+    console.error("Token generation error:", err);
+    res.status(500).json({ error: err.message });
   }
 });
 
